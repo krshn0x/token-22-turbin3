@@ -2,8 +2,8 @@
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::program::invoke;
 use anchor_spl::token_interface::{
-    approve, initialize_mint2, mint_close_authority_initialize, spl_token_2022, transfer_checked, transfer_fee_initialize, Approve,
-    InitializeMint2, Mint, MintCloseAuthorityInitialize, TokenInterface, TransferChecked, TransferFeeInitialize,
+    approve, initialize_mint2, mint_close_authority_initialize, spl_token_2022, transfer_fee_initialize, Approve,
+    InitializeMint2, Mint, MintCloseAuthorityInitialize, TokenInterface, TransferFeeInitialize,
 };
 use spl_token_2022::{
     extension::{
@@ -14,6 +14,9 @@ use spl_token_2022::{
     },
     state::Mint as MintState,
 };
+
+mod regulated;
+pub use regulated::*;
 
 // The length of a ciphertext which is how a decryptable balance is represented in the account data
 pub const AE_CIPHERTEXT_LEN: usize = 36;
@@ -30,6 +33,89 @@ const SUPPORTED_EXTENSIONS: &[ExtensionType] = &[
 #[program]
 pub mod t22 {
     use super::*;
+
+    /// Issues a fee mint whose token accounts start frozen.
+    pub fn create_stacked_mint(
+        ctx: Context<IssueMint>,
+        decimals: u8,
+        basis_points: u16,
+        maximum_fee: u64,
+    ) -> Result<()> {
+        regulated::issue_mint(&ctx.accounts, decimals, basis_points, maximum_fee, None)
+    }
+
+    /// Issues a new mint with the same base extensions, manual confidential
+    /// approval, and a permanent delegate for public balances.
+    pub fn reissue_confidential_mint(
+        ctx: Context<IssueMint>,
+        decimals: u8,
+        basis_points: u16,
+        maximum_fee: u64,
+        permanent_delegate: Pubkey,
+        withdraw_withheld_elgamal_pubkey: [u8; 32],
+    ) -> Result<()> {
+        regulated::issue_mint(
+            &ctx.accounts,
+            decimals,
+            basis_points,
+            maximum_fee,
+            Some(regulated::ConfidentialIssuance {
+                permanent_delegate,
+                withdraw_withheld_elgamal_pubkey,
+            }),
+        )
+    }
+
+    pub fn transfer_with_fee(ctx: Context<TransferWithFee>, amount: u64) -> Result<()> {
+        regulated::transfer_with_fee(&ctx.accounts, amount)
+    }
+
+    /// The freeze authority calls this after verifying the holder off-chain.
+    /// The mint's default state for future accounts stays frozen.
+    pub fn thaw_after_kyc(ctx: Context<ManageTokenAccount>) -> Result<()> {
+        regulated::thaw_after_kyc(&ctx.accounts)
+    }
+
+    /// Configure an existing token account using its owner's signature and a
+    /// verified proof of possession of the ElGamal key.
+    pub fn configure_confidential_account(
+        ctx: Context<ConfigureConfidentialAccount>,
+        decryptable_zero_balance: [u8; AE_CIPHERTEXT_LEN],
+        maximum_pending_balance_credit_counter: u64,
+    ) -> Result<()> {
+        regulated::configure_confidential_account(
+            &ctx.accounts,
+            decryptable_zero_balance,
+            maximum_pending_balance_credit_counter,
+        )
+    }
+
+    /// Separate issuer approval under the mint's manual approval policy.
+    pub fn approve_confidential_account(ctx: Context<ManageTokenAccount>) -> Result<()> {
+        regulated::approve_confidential_account(&ctx.accounts)
+    }
+
+    pub fn confidential_transfer_with_fee(
+        ctx: Context<ConfidentialTransferWithFee>,
+        new_decryptable_available_balance: [u8; AE_CIPHERTEXT_LEN],
+        auditor_ciphertext_lo: [u8; 64],
+        auditor_ciphertext_hi: [u8; 64],
+    ) -> Result<()> {
+        regulated::confidential_transfer_with_fee(
+            &ctx.accounts,
+            new_decryptable_available_balance,
+            auditor_ciphertext_lo,
+            auditor_ciphertext_hi,
+        )
+    }
+
+    pub fn withdraw_confidential(
+        ctx: Context<WithdrawConfidential>,
+        amount: u64,
+        new_decryptable_available_balance: [u8; AE_CIPHERTEXT_LEN],
+    ) -> Result<()> {
+        regulated::withdraw_confidential(&ctx.accounts, amount, new_decryptable_available_balance)
+    }
 
     ///the declarative path.
     /// Everything happens in the `#[account(init, ...)]` attribute on the
@@ -365,6 +451,12 @@ pub mod t22 {
         expected_pending_balance_credit_counter: u64,
         new_decryptable_available_balance: [u8; AE_CIPHERTEXT_LEN],
     ) -> Result<()> {
+        let current_counter = regulated::pending_credit_counter(&ctx.accounts.token_account)?;
+        require_eq!(
+            expected_pending_balance_credit_counter,
+            current_counter,
+            MintError::PendingBalanceChanged
+        );
         let balance = DecryptableBalance::from(new_decryptable_available_balance);
         let ix = confidential_instruction::apply_pending_balance(
             &ctx.accounts.token_program.key(),
@@ -428,30 +520,15 @@ pub mod t22 {
     /// authority. Note what is missing: no Approve was ever issued by the
     /// holder, and the holder is not a signer here.
     ///
-    /// A permanent delegate can move or burn tokens from every account of its
-    /// mint, forever, without consent and with no way for a holder to revoke
-    /// it. Any protocol accepting arbitrary Token-2022 mints must treat this
-    /// extension as a reason to reject the mint, not a feature to support.
+    /// The permanent delegate can move public balances from unfrozen accounts.
+    /// Confidential pending and available balances require owner-controlled
+    /// proofs and are outside the delegate's reach.
     pub fn permanent_delegate_seize(
         ctx: Context<PermanentDelegateSeize>,
         amount: u64,
         decimals: u8,
     ) -> Result<()> {
-        transfer_checked(
-            CpiContext::new(
-                ctx.accounts.token_program.key(),
-                TransferChecked {
-                    from: ctx.accounts.source.to_account_info(),
-                    mint: ctx.accounts.mint.to_account_info(),
-                    to: ctx.accounts.destination.to_account_info(),
-                    authority: ctx.accounts.permanent_delegate.to_account_info(),
-                },
-            ),
-            amount,
-            decimals,
-        )?;
-        msg!("seized {} without holder consent", amount);
-        Ok(())
+        regulated::seize_public_balance(&ctx.accounts, amount, decimals)
     }
  
 
@@ -677,4 +754,12 @@ pub struct PermanentDelegateSeize<'info> {
 pub enum MintError {
     #[msg("mint carries an extension this program has not been written to handle")]
     UnsupportedExtension,
+    #[msg("Unable to calculate the active transfer fee")]
+    TransferFeeCalculationFailed,
+    #[msg("The signer is not the mint's permanent delegate")]
+    InvalidPermanentDelegate,
+    #[msg("Pending credits changed. Read the account again before applying its balance")]
+    PendingBalanceChanged,
+    #[msg("Apply pending balance before withdrawing")]
+    PendingBalanceNotApplied,
 }

@@ -1,17 +1,25 @@
 
 use anchor_lang::{
-    prelude::Pubkey,
+    prelude::{Clock, Pubkey},
     solana_program::{instruction::Instruction, system_program},
     InstructionData, ToAccountMetas,
 };
+use anchor_spl::associated_token::{
+    get_associated_token_address_with_program_id,
+    spl_associated_token_account::instruction::create_associated_token_account,
+};
 use anchor_spl::token_interface::spl_token_2022::{
     extension::{
-        default_account_state::instruction::initialize_default_account_state,
-        mint_close_authority::MintCloseAuthority, transfer_fee::TransferFeeConfig,
+        default_account_state::{
+            instruction::initialize_default_account_state, DefaultAccountState,
+        },
+        metadata_pointer::MetadataPointer,
+        mint_close_authority::MintCloseAuthority,
+        transfer_fee::{instruction::set_transfer_fee, TransferFeeAmount, TransferFeeConfig},
         BaseStateWithExtensions, ExtensionType, StateWithExtensions,
     },
-    instruction::initialize_mint2,
-    state::{AccountState, Mint as MintState},
+    instruction::{initialize_mint2, mint_to},
+    state::{Account as TokenAccountState, AccountState, Mint as MintState},
 };
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -20,7 +28,7 @@ use solana_message::Message;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
 use t22::{accounts, instruction, ID};
- 
+
 const TOKEN_2022_PROGRAM_ID: Pubkey = anchor_spl::token_interface::spl_token_2022::ID;
 const DECIMALS: u8 = 6;
 const BASIS_POINTS: u16 = 250;
@@ -243,7 +251,169 @@ fn transfer_fee_on_the_mint_enlarges_every_token_account() {
     .unwrap();
     assert!(holder_len > BASE_ACCOUNT_LEN);
 }
- 
+
+#[test]
+fn stacked_mint_keeps_new_accounts_frozen_and_uses_the_active_epoch_fee() {
+    let (mut svm, issuer) = setup();
+    let mint = Keypair::new();
+    let mint_key = mint.pubkey();
+    let issuer_key = issuer.pubkey();
+    send(
+        &mut svm,
+        &issuer,
+        Instruction {
+            program_id: ID,
+            accounts: accounts::IssueMint {
+                payer: issuer_key,
+                mint: mint_key,
+                token_program: TOKEN_2022_PROGRAM_ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: instruction::CreateStackedMint {
+                decimals: DECIMALS,
+                basis_points: BASIS_POINTS,
+                maximum_fee: MAXIMUM_FEE,
+            }
+            .data(),
+        },
+        &[&mint],
+    );
+    let mint_account = svm.get_account(&mint_key).unwrap();
+    let state = StateWithExtensions::<MintState>::unpack(&mint_account.data).unwrap();
+    let extensions = [
+        ExtensionType::TransferFeeConfig,
+        ExtensionType::MetadataPointer,
+        ExtensionType::DefaultAccountState,
+        ExtensionType::MintCloseAuthority,
+    ];
+    assert_eq!(state.get_extension_types().unwrap(), extensions);
+    assert_eq!(
+        mint_account.data.len(),
+        ExtensionType::try_calculate_account_len::<MintState>(&extensions).unwrap()
+    );
+    let metadata = state.get_extension::<MetadataPointer>().unwrap();
+    assert_eq!(
+        Option::<Pubkey>::from(metadata.metadata_address),
+        Some(mint_key)
+    );
+    let close = state.get_extension::<MintCloseAuthority>().unwrap();
+    assert_eq!(
+        Option::<Pubkey>::from(close.close_authority),
+        Some(issuer_key)
+    );
+
+    let create_ata = |svm: &mut LiteSVM, owner: Pubkey| {
+        let ata =
+            get_associated_token_address_with_program_id(&owner, &mint_key, &TOKEN_2022_PROGRAM_ID);
+        send(
+            svm,
+            &issuer,
+            create_associated_token_account(&issuer_key, &owner, &mint_key, &TOKEN_2022_PROGRAM_ID),
+            &[],
+        );
+        let account = svm.get_account(&ata).unwrap();
+        let state = StateWithExtensions::<TokenAccountState>::unpack(&account.data).unwrap();
+        assert_eq!(state.base.state, AccountState::Frozen);
+        ata
+    };
+    let thaw = |svm: &mut LiteSVM, token_account| {
+        send(
+            svm,
+            &issuer,
+            Instruction {
+                program_id: ID,
+                accounts: accounts::ManageTokenAccount {
+                    token_account,
+                    mint: mint_key,
+                    authority: issuer_key,
+                    token_program: TOKEN_2022_PROGRAM_ID,
+                }
+                .to_account_metas(None),
+                data: instruction::ThawAfterKyc {}.data(),
+            },
+            &[],
+        );
+    };
+    let source = create_ata(&mut svm, issuer_key);
+    thaw(&mut svm, source);
+    let destination = create_ata(&mut svm, Pubkey::new_unique());
+
+    let mint_account = svm.get_account(&mint_key).unwrap();
+    let state = StateWithExtensions::<MintState>::unpack(&mint_account.data).unwrap();
+    assert_eq!(
+        state.get_extension::<DefaultAccountState>().unwrap().state,
+        AccountState::Frozen as u8
+    );
+    send(
+        &mut svm,
+        &issuer,
+        mint_to(
+            &TOKEN_2022_PROGRAM_ID,
+            &mint_key,
+            &source,
+            &issuer_key,
+            &[],
+            3_000,
+        )
+        .unwrap(),
+        &[],
+    );
+    let transfer = Instruction {
+        program_id: ID,
+        accounts: accounts::TransferWithFee {
+            source,
+            mint: mint_key,
+            destination,
+            authority: issuer_key,
+            token_program: TOKEN_2022_PROGRAM_ID,
+        }
+        .to_account_metas(None),
+        data: instruction::TransferWithFee { amount: 1_001 }.data(),
+    };
+    let logs = send_expecting_failure(&mut svm, &issuer, transfer.clone());
+    assert!(logs.contains("Account is frozen"), "{logs}");
+    thaw(&mut svm, destination);
+
+    send(
+        &mut svm,
+        &issuer,
+        set_transfer_fee(
+            &TOKEN_2022_PROGRAM_ID,
+            &mint_key,
+            &issuer_key,
+            &[],
+            1_000,
+            50,
+        )
+        .unwrap(),
+        &[],
+    );
+    let read_destination = |svm: &LiteSVM| {
+        let account = svm.get_account(&destination).unwrap();
+        let state = StateWithExtensions::<TokenAccountState>::unpack(&account.data).unwrap();
+        (
+            state.base.amount,
+            u64::from(
+                state
+                    .get_extension::<TransferFeeAmount>()
+                    .unwrap()
+                    .withheld_amount,
+            ),
+        )
+    };
+    svm.expire_blockhash();
+    send(&mut svm, &issuer, transfer.clone(), &[]);
+    assert_eq!(read_destination(&svm), (975, 26));
+
+    let mut clock = svm.get_sysvar::<Clock>();
+    clock.epoch += 2;
+    svm.set_sysvar(&clock);
+    svm.expire_blockhash();
+    send(&mut svm, &issuer, transfer, &[]);
+    assert_eq!(read_destination(&svm), (1_926, 76));
+}
+
 #[test]
 fn validation_accepts_a_mint_whose_extensions_are_allowlisted() {
     let (mut svm, payer) = setup();
@@ -362,4 +532,3 @@ fn validation_rejects_a_forged_mint_owned_by_another_program() {
         "forged mint was accepted, so the owner check is missing:\n{logs}"
     );
 }
- 

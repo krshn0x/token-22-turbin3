@@ -1,28 +1,42 @@
 //! Stage 1 of the confidential lifecycle: mint, account, configure.
 
 use anchor_lang::{
-    prelude::Pubkey,
+    prelude::{Clock, Pubkey},
     solana_program::{instruction::Instruction, system_program},
     InstructionData, ToAccountMetas,
 };
+use anchor_spl::associated_token::{
+    get_associated_token_address_with_program_id,
+    spl_associated_token_account::instruction::create_associated_token_account,
+};
 use litesvm::LiteSVM;
 use proofext::instruction::ProofLocation;
-use proofgen::{transfer::transfer_split_proof_data, transfer_with_fee::transfer_with_fee_split_proof_data ,withdraw::withdraw_proof_data};
+use proofgen::{
+    transfer::transfer_split_proof_data, transfer_with_fee::transfer_with_fee_split_proof_data,
+    withdraw::withdraw_proof_data,
+};
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_keypair::Keypair;
 use solana_message::Message;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use std::num::NonZeroI8;
 use t22::{accounts, instruction, ID};
 use t22new::{
     extension::{
-        confidential_transfer::{instruction as ct_ix, ConfidentialTransferAccount},
-        confidential_transfer_fee::{instruction::{disable_harvest_to_mint, enable_harvest_to_mint},ConfidentialTransferFeeAmount, ConfidentialTransferFeeConfig},
+        confidential_transfer::{
+            instruction as ct_ix, ConfidentialTransferAccount, ConfidentialTransferMint,
+        },
+        confidential_transfer_fee::{
+            instruction::{disable_harvest_to_mint, enable_harvest_to_mint},
+            ConfidentialTransferFeeAmount, ConfidentialTransferFeeConfig,
+        },
+        permanent_delegate::get_permanent_delegate,
+        transfer_fee::{TransferFeeAmount, TransferFeeConfig},
         BaseStateWithExtensions, ExtensionType, StateWithExtensions,
     },
     instruction::{initialize_account3, mint_to},
-    state::{Account as TokenAccountState, Mint as MintState}
+    state::{Account as TokenAccountState, AccountState, Mint as MintState},
 };
 use zk::{
     encryption::{
@@ -55,14 +69,23 @@ fn setup() -> (LiteSVM, Keypair) {
 }
 
 fn send(svm: &mut LiteSVM, payer: &Keypair, ixs: &[Instruction], extra: &[&Keypair]) {
+    try_send(svm, payer, ixs, extra).unwrap_or_else(|logs| panic!("tx failed: {logs}"));
+}
+
+fn try_send(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    ixs: &[Instruction],
+    extra: &[&Keypair],
+) -> Result<(), String> {
     let mut signers: Vec<&Keypair> = vec![payer];
     signers.extend_from_slice(extra);
     let bh = svm.latest_blockhash();
     let mut tx = Transaction::new_unsigned(Message::new(ixs, Some(&payer.pubkey())));
     tx.try_sign(&signers, bh).unwrap();
-    if let Err(e) = svm.send_transaction(tx) {
-        panic!("tx failed: {:#?}", e.meta.logs);
-    }
+    svm.send_transaction(tx)
+        .map(|_| ())
+        .map_err(|e| format!("{e:#?}"))
 }
 
 #[test]
@@ -847,61 +870,85 @@ fn a_holder_on_a_fee_mint_carries_its_own_withheld_balance() {
 
 
 
-/// Create a fee bearing confidential holder: a token account sized for all
-/// three account extensions, initialized, and configured.
-fn configure_fee_holder(
+/// A sponsor creates the frozen ATA and its owner separately opts in.
+fn configure_reissued_mint_holder(
     svm: &mut LiteSVM,
     payer: &Keypair,
     mint: &Pubkey,
     owner: &Keypair,
 ) -> Holder {
-    let space = ExtensionType::try_calculate_account_len::<TokenAccountState>(&[
-        ExtensionType::TransferFeeAmount,
-        ExtensionType::ConfidentialTransferAccount,
-        ExtensionType::ConfidentialTransferFeeAmount,
-    ])
-    .unwrap();
-    let ta = Keypair::new();
-    let lamports = svm.minimum_balance_for_rent_exemption(space);
+    let account =
+        get_associated_token_address_with_program_id(&owner.pubkey(), mint, &TOKEN_2022_PROGRAM_ID);
     send(
         svm,
         payer,
-        &[
-            solana_system_interface::instruction::create_account(
-                &payer.pubkey(),
-                &ta.pubkey(),
-                lamports,
-                space as u64,
-                &TOKEN_2022_PROGRAM_ID,
-            ),
-            initialize_account3(&TOKEN_2022_PROGRAM_ID, &ta.pubkey(), mint, &owner.pubkey())
-                .unwrap(),
-        ],
-        &[&ta],
+        &[create_associated_token_account(
+            &payer.pubkey(),
+            &owner.pubkey(),
+            mint,
+            &TOKEN_2022_PROGRAM_ID,
+        )],
+        &[],
     );
- 
+    let before = svm.get_account(&account).unwrap();
+    let state = StateWithExtensions::<TokenAccountState>::unpack(&before.data).unwrap();
+    assert_eq!(state.base.state, AccountState::Frozen);
+    assert!(state
+        .get_extension::<ConfidentialTransferAccount>()
+        .is_err());
+
+    let manage_account = |authority| {
+        accounts::ManageTokenAccount {
+            token_account: account,
+            mint: *mint,
+            authority,
+            token_program: TOKEN_2022_PROGRAM_ID,
+        }
+        .to_account_metas(None)
+    };
+    let thaw = |authority| Instruction {
+        program_id: ID,
+        accounts: manage_account(authority),
+        data: instruction::ThawAfterKyc {}.data(),
+    };
+    assert!(try_send(svm, payer, &[thaw(owner.pubkey())], &[owner]).is_err());
+    send(svm, payer, &[thaw(payer.pubkey())], &[]);
+    let thawed = svm.get_account(&account).unwrap();
+
     let (elgamal, aes) = derive_confidential_keys(owner, b"").unwrap();
     let proof = build_pubkey_validity_proof_data(&elgamal).unwrap();
-    let ixs = ct_ix::configure_account(
-        &TOKEN_2022_PROGRAM_ID,
-        &ta.pubkey(),
-        mint,
-        &aes.encrypt(0).into(),
-        65536,
-        &owner.pubkey(),
-        &[],
-        ProofLocation::InstructionOffset(NonZeroI8::new(1).unwrap(), &proof),
-    )
-    .unwrap();
-    send(svm, payer, &ixs, &[owner]);
- 
+    let proof_context = stage_proof(svm, payer, ProofInstruction::VerifyPubkeyValidity, &proof);
+    let config = |owner| Instruction {
+        program_id: ID,
+        accounts: accounts::ConfigureConfidentialAccount {
+            payer: payer.pubkey(),
+            token_account: account,
+            mint: *mint,
+            owner,
+            pubkey_validity_proof: proof_context,
+            token_program: TOKEN_2022_PROGRAM_ID,
+            system_program: system_program::ID,
+        }
+        .to_account_metas(None),
+        data: instruction::ConfigureConfidentialAccount {
+            decryptable_zero_balance: aes.encrypt(0).to_bytes(),
+            maximum_pending_balance_credit_counter: 65_536,
+        }
+        .data(),
+    };
+    assert!(try_send(svm, payer, &[config(payer.pubkey())], &[]).is_err());
+    assert_eq!(svm.get_account(&account).unwrap(), thawed);
+    send(svm, payer, &[config(owner.pubkey())], &[owner]);
+    close_contexts(svm, payer, &[proof_context]);
+    assert!(!bool::from(read_ct(svm, &account).approved));
+
     Holder {
-        account: ta.pubkey(),
+        account,
         elgamal,
         aes,
     }
 }
- 
+
 /// Read the withheld fee sitting on a token account. Encrypted under the fee
 /// authority's key, so only that key can read it, not the holder's.
 fn withheld_on_account(svm: &LiteSVM, account: &Pubkey, fee_authority: &ElGamalKeypair) -> u64 {
@@ -915,17 +962,62 @@ fn withheld_on_account(svm: &LiteSVM, account: &Pubkey, fee_authority: &ElGamalK
 }
  
 #[test]
-fn a_confidential_transfer_with_fee_withholds_an_encrypted_fee() {
+fn reissued_mint_supports_manual_confidential_lifecycle_and_public_only_seizure() {
     let (mut svm, payer) = setup();
-    let (mint, fee_authority) = create_fee_mint(&mut svm, &payer);
- 
-    let alice_owner = payer.insecure_clone();
+    let delegate = Keypair::new();
+    let mint = Keypair::new();
+    let mint_key = mint.pubkey();
+    let (fee_authority, _) = derive_confidential_keys(&payer, b"withheld-fees").unwrap();
+    send(
+        &mut svm,
+        &payer,
+        &[Instruction {
+            program_id: ID,
+            accounts: accounts::IssueMint {
+                payer: payer.pubkey(),
+                mint: mint_key,
+                token_program: TOKEN_2022_PROGRAM_ID,
+                system_program: system_program::ID,
+            }
+            .to_account_metas(None),
+            data: instruction::ReissueConfidentialMint {
+                decimals: DECIMALS,
+                basis_points: FEE_BASIS_POINTS,
+                maximum_fee: MAXIMUM_FEE,
+                permanent_delegate: delegate.pubkey(),
+                withdraw_withheld_elgamal_pubkey: fee_authority.pubkey().into(),
+            }
+            .data(),
+        }],
+        &[&mint],
+    );
+    let mint_account = svm.get_account(&mint_key).unwrap();
+    let mint_state = StateWithExtensions::<MintState>::unpack(&mint_account.data).unwrap();
+    let extensions = [
+        ExtensionType::TransferFeeConfig,
+        ExtensionType::MetadataPointer,
+        ExtensionType::DefaultAccountState,
+        ExtensionType::MintCloseAuthority,
+        ExtensionType::PermanentDelegate,
+        ExtensionType::ConfidentialTransferMint,
+        ExtensionType::ConfidentialTransferFeeConfig,
+    ];
+    assert_eq!(mint_state.get_extension_types().unwrap(), extensions);
+    assert_eq!(
+        mint_account.data.len(),
+        ExtensionType::try_calculate_account_len::<MintState>(&extensions).unwrap()
+    );
+    assert_eq!(get_permanent_delegate(&mint_state), Some(delegate.pubkey()));
+    let ct_mint = mint_state
+        .get_extension::<ConfidentialTransferMint>()
+        .unwrap();
+    assert!(!bool::from(ct_mint.auto_approve_new_accounts));
+
+    let alice_owner = Keypair::new();
     let bob_owner = Keypair::new();
-    svm.airdrop(&bob_owner.pubkey(), 10_000_000_000).unwrap();
- 
-    let alice = configure_fee_holder(&mut svm, &payer, &mint.pubkey(), &alice_owner);
-    let bob = configure_fee_holder(&mut svm, &payer, &mint.pubkey(), &bob_owner);
- 
+    let alice = configure_reissued_mint_holder(&mut svm, &payer, &mint_key, &alice_owner);
+    let bob = configure_reissued_mint_holder(&mut svm, &payer, &mint_key, &bob_owner);
+
     // Fund alice and move it into her confidential available balance.
     send(
         &mut svm,
@@ -941,32 +1033,77 @@ fn a_confidential_transfer_with_fee_withholds_an_encrypted_fee() {
         .unwrap()],
         &[],
     );
+    let deposit = Instruction {
+        program_id: ID,
+        accounts: accounts::DepositConfidential {
+            token_account: alice.account,
+            mint: mint_key,
+            authority: alice_owner.pubkey(),
+            token_program: TOKEN_2022_PROGRAM_ID,
+        }
+        .to_account_metas(None),
+        data: instruction::DepositConfidential {
+            amount: 100_000,
+            decimals: DECIMALS,
+        }
+        .data(),
+    };
+    let logs = try_send(&mut svm, &payer, &[deposit.clone()], &[&alice_owner]).unwrap_err();
+    assert!(logs.contains("not approved"), "{logs}");
+
+    let approve = |token_account, authority| Instruction {
+        program_id: ID,
+        accounts: accounts::ManageTokenAccount {
+            token_account,
+            mint: mint_key,
+            authority,
+            token_program: TOKEN_2022_PROGRAM_ID,
+        }
+        .to_account_metas(None),
+        data: instruction::ApproveConfidentialAccount {}.data(),
+    };
+    assert!(try_send(
+        &mut svm,
+        &payer,
+        &[approve(alice.account, alice_owner.pubkey())],
+        &[&alice_owner]
+    )
+    .is_err());
     send(
         &mut svm,
         &payer,
-        &[Instruction {
-            program_id: ID,
-            accounts: accounts::DepositConfidential {
-                token_account: alice.account,
-                mint: mint.pubkey(),
-                authority: payer.pubkey(),
-                token_program: TOKEN_2022_PROGRAM_ID,
-            }
-            .to_account_metas(None),
-            data: instruction::DepositConfidential {
-                amount: 100_000,
-                decimals: DECIMALS,
-            }
-            .data(),
-        }],
+        &[
+            approve(alice.account, payer.pubkey()),
+            approve(bob.account, payer.pubkey()),
+        ],
         &[],
     );
+    assert!(bool::from(read_ct(&svm, &alice.account).approved));
+    assert!(bool::from(read_ct(&svm, &bob.account).approved));
+    svm.expire_blockhash();
+    send(&mut svm, &payer, &[deposit], &[&alice_owner]);
+    let stale_apply = Instruction {
+        program_id: ID,
+        accounts: accounts::ApplyPendingBalance {
+            token_account: alice.account,
+            authority: alice_owner.pubkey(),
+            token_program: TOKEN_2022_PROGRAM_ID,
+        }
+        .to_account_metas(None),
+        data: instruction::ApplyPendingBalance {
+            expected_pending_balance_credit_counter: 0,
+            new_decryptable_available_balance: alice.aes.encrypt(0).to_bytes(),
+        }
+        .data(),
+    };
+    let logs = try_send(&mut svm, &payer, &[stale_apply], &[&alice_owner]).unwrap_err();
+    assert!(logs.contains("PendingBalanceChanged"), "{logs}");
     apply_pending(&mut svm, &payer, &alice, &alice_owner);
- 
+
     let alice_available = available_balance(&read_ct(&svm, &alice.account), &alice.elgamal);
     assert_eq!(alice_available, 100_000);
     assert_eq!(withheld_on_account(&svm, &bob.account, &fee_authority), 0);
- 
+
     // ---- the fee bearing transfer ----------------------------------------
     let transfer_amount = 10_000u64;
     let ct = read_ct(&svm, &alice.account);
@@ -976,7 +1113,10 @@ fn a_confidential_transfer_with_fee_withholds_an_encrypted_fee() {
         .elgamal_pubkey
         .try_into()
         .unwrap();
- 
+    let fee_config = mint_state.get_extension::<TransferFeeConfig>().unwrap();
+    let epoch = svm.get_sysvar::<Clock>().epoch;
+    let active_fee = fee_config.get_epoch_fee(epoch);
+
     // Five proofs now. The two extra ones exist because the fee is
     // a percentage of an amount nobody can see:
     //
@@ -999,11 +1139,11 @@ fn a_confidential_transfer_with_fee_withholds_an_encrypted_fee() {
         &bob_pubkey,
         None,
         fee_authority.pubkey(),
-        FEE_BASIS_POINTS,
-        MAXIMUM_FEE,
+        active_fee.transfer_fee_basis_points.into(),
+        active_fee.maximum_fee.into(),
     )
     .unwrap();
- 
+
     let eq_ctx = stage_proof(
         &mut svm,
         &payer,
@@ -1036,55 +1176,59 @@ fn a_confidential_transfer_with_fee_withholds_an_encrypted_fee() {
         ProofInstruction::VerifyBatchedRangeProofU256,
         &proofs.range_proof_data,
     );
- 
+
     let new_alice_decryptable = alice.aes.encrypt(alice_available - transfer_amount);
-    let ixs = ct_ix::transfer_with_fee(
-        &TOKEN_2022_PROGRAM_ID,
-        &alice.account,
-        &mint.pubkey(),
-        &bob.account,
-        &new_alice_decryptable.into(),
-        &proofs
-            .transfer_amount_ciphertext_validity_proof_data_with_ciphertext
-            .ciphertext_lo,
-        &proofs
-            .transfer_amount_ciphertext_validity_proof_data_with_ciphertext
-            .ciphertext_hi,
-        &alice_owner.pubkey(),
-        &[],
-        ProofLocation::ContextStateAccount(&eq_ctx),
-        ProofLocation::ContextStateAccount(&val_ctx),
-        ProofLocation::ContextStateAccount(&pct_ctx),
-        ProofLocation::ContextStateAccount(&fee_val_ctx),
-        ProofLocation::ContextStateAccount(&range_ctx),
-    )
-    .unwrap();
-    send(&mut svm, &payer, &ixs, &[&alice_owner]);
- 
+    let amount_proof = &proofs.transfer_amount_ciphertext_validity_proof_data_with_ciphertext;
+    let transfer = Instruction {
+        program_id: ID,
+        accounts: accounts::ConfidentialTransferWithFee {
+            source: alice.account,
+            mint: mint_key,
+            destination: bob.account,
+            owner: alice_owner.pubkey(),
+            equality_proof: eq_ctx,
+            transfer_amount_validity_proof: val_ctx,
+            fee_percentage_proof: pct_ctx,
+            fee_validity_proof: fee_val_ctx,
+            range_proof: range_ctx,
+            token_program: TOKEN_2022_PROGRAM_ID,
+        }
+        .to_account_metas(None),
+        data: instruction::ConfidentialTransferWithFee {
+            new_decryptable_available_balance: new_alice_decryptable.to_bytes(),
+            auditor_ciphertext_lo: amount_proof.ciphertext_lo.0,
+            auditor_ciphertext_hi: amount_proof.ciphertext_hi.0,
+        }
+        .data(),
+    };
+    send(&mut svm, &payer, &[transfer], &[&alice_owner]);
+
     close_contexts(
         &mut svm,
         &payer,
         &[eq_ctx, val_ctx, pct_ctx, fee_val_ctx, range_ctx],
     );
- 
+
     // ---- what the fee did -------------------------------------------------
-    let expected_fee = transfer_amount * u64::from(FEE_BASIS_POINTS) / 10_000;
- 
+    let expected_fee = fee_config
+        .calculate_epoch_fee(epoch, transfer_amount)
+        .unwrap();
+
     // The fee is withheld on the recipient's account, not deducted from the
     // sender. Alice is debited the full amount.
     let alice_after = available_balance(&read_ct(&svm, &alice.account), &alice.elgamal);
     assert_eq!(alice_after, alice_available - transfer_amount);
- 
+
     // Bob receives the amount minus the fee, still in pending.
     let bob_pending = pending_balance(&read_ct(&svm, &bob.account), &bob.elgamal);
     println!("transfer={transfer_amount} fee={expected_fee} bob_pending={bob_pending}");
     assert_eq!(bob_pending, transfer_amount - expected_fee);
- 
+
     // And the fee sits on bob's account, readable only by the fee authority.
     let withheld = withheld_on_account(&svm, &bob.account, &fee_authority);
     println!("withheld on bob's account = {withheld}");
     assert_eq!(withheld, expected_fee);
- 
+
     // Bob cannot read it. The ciphertext is under the fee authority's key.
     let acct = svm.get_account(&bob.account).unwrap();
     let state = StateWithExtensions::<TokenAccountState>::unpack(&acct.data).unwrap();
@@ -1095,5 +1239,123 @@ fn a_confidential_transfer_with_fee_withholds_an_encrypted_fee() {
         .try_into()
         .unwrap();
     assert_ne!(bob.elgamal.secret().decrypt_u32(&raw), Some(expected_fee));
+
+    let withdraw =
+        |equality_proof, range_proof, amount, new_decryptable_available_balance| Instruction {
+            program_id: ID,
+            accounts: accounts::WithdrawConfidential {
+                token_account: bob.account,
+                mint: mint_key,
+                owner: bob_owner.pubkey(),
+                equality_proof,
+                range_proof,
+                token_program: TOKEN_2022_PROGRAM_ID,
+            }
+            .to_account_metas(None),
+            data: instruction::WithdrawConfidential {
+                amount,
+                new_decryptable_available_balance,
+            }
+            .data(),
+        };
+    let logs = try_send(
+        &mut svm,
+        &payer,
+        &[withdraw(
+            bob.account,
+            bob.account,
+            1_000,
+            bob.aes.encrypt(0).to_bytes(),
+        )],
+        &[&bob_owner],
+    )
+    .unwrap_err();
+    assert!(logs.contains("PendingBalanceNotApplied"), "{logs}");
+    apply_pending(&mut svm, &payer, &bob, &bob_owner);
+    let bob_ct = read_ct(&svm, &bob.account);
+    let bob_available = available_balance(&bob_ct, &bob.elgamal);
+    assert_eq!(bob_available, transfer_amount - expected_fee);
+
+    let withdraw_amount = 1_000;
+    let seize = Instruction {
+        program_id: ID,
+        accounts: accounts::PermanentDelegateSeize {
+            source: bob.account,
+            mint: mint_key,
+            destination: alice.account,
+            permanent_delegate: delegate.pubkey(),
+            token_program: TOKEN_2022_PROGRAM_ID,
+        }
+        .to_account_metas(None),
+        data: instruction::PermanentDelegateSeize {
+            amount: withdraw_amount,
+            decimals: DECIMALS,
+        }
+        .data(),
+    };
+    let logs = try_send(&mut svm, &payer, &[seize.clone()], &[&delegate]).unwrap_err();
+    assert!(logs.contains("insufficient funds"), "{logs}");
+    assert_eq!(
+        available_balance(&read_ct(&svm, &bob.account), &bob.elgamal),
+        bob_available
+    );
+
+    let proofs = withdraw_proof_data(
+        &bob_ct.available_balance.try_into().unwrap(),
+        bob_available,
+        withdraw_amount,
+        &bob.elgamal,
+    )
+    .unwrap();
+    let eq_ctx = stage_proof(
+        &mut svm,
+        &payer,
+        ProofInstruction::VerifyCiphertextCommitmentEquality,
+        &proofs.equality_proof_data,
+    );
+    let range_ctx = stage_proof(
+        &mut svm,
+        &payer,
+        ProofInstruction::VerifyBatchedRangeProofU64,
+        &proofs.range_proof_data,
+    );
+    let remaining = bob_available - withdraw_amount;
+    send(
+        &mut svm,
+        &payer,
+        &[withdraw(
+            eq_ctx,
+            range_ctx,
+            withdraw_amount,
+            bob.aes.encrypt(remaining).to_bytes(),
+        )],
+        &[&bob_owner],
+    );
+    close_contexts(&mut svm, &payer, &[eq_ctx, range_ctx]);
+
+    let bob_account = svm.get_account(&bob.account).unwrap();
+    let bob_state = StateWithExtensions::<TokenAccountState>::unpack(&bob_account.data).unwrap();
+    assert_eq!(bob_state.base.amount, withdraw_amount);
+    svm.expire_blockhash();
+    send(&mut svm, &payer, &[seize], &[&delegate]);
+    let alice_account = svm.get_account(&alice.account).unwrap();
+    let alice_state =
+        StateWithExtensions::<TokenAccountState>::unpack(&alice_account.data).unwrap();
+    let seizure_fee = fee_config
+        .calculate_epoch_fee(epoch, withdraw_amount)
+        .unwrap();
+    assert_eq!(alice_state.base.amount, withdraw_amount - seizure_fee);
+    assert_eq!(
+        u64::from(
+            alice_state
+                .get_extension::<TransferFeeAmount>()
+                .unwrap()
+                .withheld_amount
+        ),
+        seizure_fee
+    );
+    assert_eq!(
+        available_balance(&read_ct(&svm, &bob.account), &bob.elgamal),
+        remaining
+    );
 }
- 
